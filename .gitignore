@@ -1,0 +1,4 @@
+/whisper-*
+__pycache__
+*.egg-info
+
