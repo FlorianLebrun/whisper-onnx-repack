@@ -30,6 +30,12 @@ const args = await yargs(hideBin(Deno.args))
     default: "transcribe" as const,
     describe: "transcribe | translate",
   })
+  .option("quantized", {
+    alias: "q",
+    type: "boolean",
+    default: false,
+    describe: "Use INT8 quantized ONNX models (*_quantized.onnx)",
+  })
   .strict()
   .parse()
 
@@ -37,28 +43,43 @@ const audioPath = args.audio as string
 const modelDir = args.modelDir as string
 const task = args.task as "transcribe" | "translate"
 const language = args.language as string | undefined
+const quantized = args.quantized as boolean
 
-async function ensureOnnxLayout(baseDir: string): Promise<void> {
+async function ensureOnnxLayout(baseDir: string, useQuantized: boolean): Promise<void> {
   const onnxDir = `${baseDir}/onnx`
-  const mergedDecoder = `${onnxDir}/decoder_model_merged.onnx`
-
   await Deno.mkdir(onnxDir, { recursive: true })
-  for (const file of [
-    "encoder_model.onnx",
-    "decoder_model.onnx",
-    "decoder_with_past_model.onnx",
-    "decoder_model_merged.onnx",
-  ]) {
-    const src = `${baseDir}/${file}`
-    const dst = `${onnxDir}/${file}`
+
+  // Map: target name in onnx/ → source name in baseDir
+  const fileMappings: [string, string][] = useQuantized
+    ? [
+        ["encoder_model.onnx", "encoder_model_quantized.onnx"],
+        ["decoder_model_merged.onnx", "decoder_model_merged_quantized.onnx"],
+      ]
+    : [
+        ["encoder_model.onnx", "encoder_model.onnx"],
+        ["decoder_model.onnx", "decoder_model.onnx"],
+        ["decoder_with_past_model.onnx", "decoder_with_past_model.onnx"],
+        ["decoder_model_merged.onnx", "decoder_model_merged.onnx"],
+      ]
+
+  for (const [dstName, srcName] of fileMappings) {
+    const src = `${baseDir}/${srcName}`
+    const dst = `${onnxDir}/${dstName}`
     try {
       await Deno.stat(src)
-      await Deno.copyFile(src, dst)
     } catch {
-      // Optional files are skipped.
+      continue // Optional files are skipped.
+    }
+    try { await Deno.remove(dst) } catch { /* ok if missing */ }
+    try {
+      await Deno.symlink(await Deno.realPath(src), dst)
+    } catch {
+      // Symlinks may require elevated privileges on Windows; fall back to hard link
+      await Deno.link(await Deno.realPath(src), dst)
     }
   }
 
+  const mergedDecoder = `${onnxDir}/decoder_model_merged.onnx`
   try {
     await Deno.stat(mergedDecoder)
   } catch {
@@ -131,9 +152,9 @@ async function decodeAudioTo16kMono(audioFilePath: string): Promise<Float32Array
 env.allowLocalModels = true
 env.allowRemoteModels = false
 
-await ensureOnnxLayout(modelDir)
+await ensureOnnxLayout(modelDir, quantized)
 
-console.log(`Loading ONNX model from ${modelDir} ...`)
+console.log(`Loading ONNX model from ${modelDir} (${quantized ? "INT8 quantized" : "FP32"}) ...`)
 const asr = await pipeline("automatic-speech-recognition", modelDir, {
   local_files_only: true,
   device: "cpu",

@@ -22,7 +22,7 @@ const args = await yargs(Deno.args)
   .option("model-dir", {
     alias: "m",
     type: "string",
-    default: "./whisper-onnx",
+    default: "./models/whisper-base",
     describe: "Path to ONNX model dir",
   })
   .option("language", {
@@ -51,6 +51,14 @@ const modelDir = args.modelDir as string;
 const language = args.language as string | undefined;
 const task = args.task as "transcribe" | "translate";
 const strideS = args.stride as number;
+
+// ─── Model file paths ──────────────────────────────────────────────────────────
+
+const MODEL_VOCAB_PATH = `${modelDir}/vocab.json`;
+const MODEL_ADDED_TOKENS_PATH = `${modelDir}/added_tokens.json`;
+const MODEL_CONFIG_PATH = `${modelDir}/config.json`;
+const MODEL_ENCODER_PATH = `${modelDir}/encoder_model.onnx`;
+const MODEL_DECODER_PATH = `${modelDir}/decoder_model.onnx`;
 
 // ─── Audio loading ─────────────────────────────────────────────────────────────
 
@@ -273,8 +281,8 @@ interface TokenizerVocab {
 }
 
 async function loadVocab(modelDir: string): Promise<TokenizerVocab> {
-  const vocabJson = JSON.parse(await Deno.readTextFile(`${modelDir}/vocab.json`));
-  const addedJson = JSON.parse(await Deno.readTextFile(`${modelDir}/added_tokens.json`));
+  const vocabJson = JSON.parse(await Deno.readTextFile(MODEL_VOCAB_PATH));
+  const addedJson = JSON.parse(await Deno.readTextFile(MODEL_ADDED_TOKENS_PATH));
   const idToToken = new Map<number, string>();
   const tokenToId = new Map<string, number>();
   for (const [token, id] of Object.entries(vocabJson)) {
@@ -499,7 +507,7 @@ async function detectLanguage(
 
 async function run() {
   const vocab = await loadVocab(modelDir);
-  const config = JSON.parse(await Deno.readTextFile(`${modelDir}/config.json`));
+  const config = JSON.parse(await Deno.readTextFile(MODEL_CONFIG_PATH));
 
   const eosTokenId = vocab.tokenToId.get("<|endoftext|>")!;
   const numDecoderLayers: number = config.decoder_layers;
@@ -513,11 +521,11 @@ async function run() {
   // Load ONNX sessions
   console.log(`Loading ONNX models from ${modelDir} ...`);
   const encoderSession = await ort.InferenceSession.create(
-    `${modelDir}/encoder_model.onnx`,
+    MODEL_ENCODER_PATH,
     { executionProviders: ["cpu"] },
   );
   const decoderSession = await ort.InferenceSession.create(
-    `${modelDir}/decoder_model_merged.onnx`,
+    MODEL_DECODER_PATH,
     { executionProviders: ["cpu"], graphOptimizationLevel: "disabled" },
   );
 
