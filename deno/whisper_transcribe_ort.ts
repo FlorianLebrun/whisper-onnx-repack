@@ -8,63 +8,49 @@
 import * as ort from "npm:onnxruntime-node";
 import { MPEGDecoder } from "npm:mpg123-decoder";
 import { decode as decodeWav } from "npm:wav-decoder";
+import yargs from "npm:yargs";
 
 // ─── CLI ───────────────────────────────────────────────────────────────────────
 
-type CliArgs = {
-  audio?: string;
-  modelDir: string;
-  language?: string;
-  task: "transcribe" | "translate";
-  maxNewTokens: number;
-  help: boolean;
-};
+const args = await yargs(Deno.args)
+  .option("audio", {
+    alias: "a",
+    type: "string",
+    default: "samples/transcribing_1.mp3",
+    describe: "Path to audio file (.mp3, .wav)",
+  })
+  .option("model-dir", {
+    alias: "m",
+    type: "string",
+    default: "./whisper-onnx",
+    describe: "Path to ONNX model dir",
+  })
+  .option("language", {
+    alias: "l",
+    type: "string",
+    describe: "Language code e.g. 'en', 'fr' (auto-detect if omitted)",
+  })
+  .option("task", {
+    alias: "t",
+    type: "string",
+    choices: ["transcribe", "translate"] as const,
+    default: "transcribe" as const,
+    describe: "transcribe | translate",
+  })
+  .option("stride", {
+    alias: "s",
+    type: "number",
+    default: 5,
+    describe: "Overlap in seconds between consecutive 30s chunks",
+  })
+  .strict()
+  .parse();
 
-function parseCliArgs(argv: string[]): CliArgs {
-  const parsed: CliArgs = {
-    modelDir: "./whisper-onnx",
-    task: "transcribe",
-    maxNewTokens: 448,
-    help: false,
-  };
-  for (let i = 0; i < argv.length; i++) {
-    const cur = argv[i];
-    if (cur === "--help" || cur === "-h") { parsed.help = true; continue; }
-    if (cur === "--model-dir" || cur === "-m") { parsed.modelDir = argv[++i] ?? parsed.modelDir; continue; }
-    if (cur === "--language" || cur === "-l") { parsed.language = argv[++i]; continue; }
-    if (cur === "--task" || cur === "-t") {
-      const v = argv[++i];
-      if (v === "transcribe" || v === "translate") parsed.task = v;
-      continue;
-    }
-    if (cur === "--max-new-tokens") {
-      const v = Number(argv[++i]);
-      if (!Number.isNaN(v) && v > 0) parsed.maxNewTokens = v;
-      continue;
-    }
-    if (cur.startsWith("-")) continue;
-    if (!parsed.audio) parsed.audio = cur;
-  }
-  return parsed;
-}
-
-const args = parseCliArgs(Deno.args);
-if (args.help || !args.audio) {
-  console.log(`Usage:
-  deno task whisper-transcribe-ort -- <audio_file> [options]
-
-Options:
-  --model-dir, -m <path>   Path to ONNX model dir (default: ./whisper-onnx)
-  --language, -l <code>    Language code e.g. 'en', 'fr' (auto-detect if omitted)
-  --task, -t <task>        transcribe | translate (default: transcribe)
-  --max-new-tokens <n>     Max tokens to generate (default: 448)
-
-Examples:
-  deno task whisper-transcribe-ort -- samples/transcribing_1.mp3
-  deno task whisper-transcribe-ort -- samples/transcribing_1.mp3 --language en
-`);
-  Deno.exit(0);
-}
+const audioPath = args.audio as string;
+const modelDir = args.modelDir as string;
+const language = args.language as string | undefined;
+const task = args.task as "transcribe" | "translate";
+const strideS = args.stride as number;
 
 // ─── Audio loading ─────────────────────────────────────────────────────────────
 
@@ -355,21 +341,25 @@ function buildByteToUnicode(): Map<number, number> {
 
 // ─── Forced decoder IDs (language + task tokens) ──────────────────────────────
 
+/** Return all language token IDs and their codes (e.g. "en", "fr"). */
+function getLanguageTokenIds(vocab: TokenizerVocab): { id: number; code: string }[] {
+  const langs: { id: number; code: string }[] = [];
+  for (const [token, id] of vocab.tokenToId.entries()) {
+    const m = token.match(/^<\|([a-z]{2,3})\|>$/);
+    if (m && id >= 50259 && id <= 50357) {
+      langs.push({ id, code: m[1] });
+    }
+  }
+  return langs;
+}
+
 function buildInitialTokens(
   vocab: TokenizerVocab,
-  language: string | undefined,
+  langTokenId: number,
   task: "transcribe" | "translate",
 ): number[] {
   const startOfTranscript = vocab.tokenToId.get("<|startoftranscript|>")!;
-  const tokens = [startOfTranscript];
-
-  if (language) {
-    const langToken = vocab.tokenToId.get(`<|${language}|>`);
-    if (langToken === undefined) {
-      throw new Error(`Unknown language code: ${language}`);
-    }
-    tokens.push(langToken);
-  }
+  const tokens = [startOfTranscript, langTokenId];
 
   const taskToken = vocab.tokenToId.get(`<|${task}|>`);
   if (taskToken !== undefined) {
@@ -387,49 +377,20 @@ function buildInitialTokens(
 
 // ─── ONNX Runtime inference ────────────────────────────────────────────────────
 
-async function run() {
-  const modelDir = args.modelDir;
-  const vocab = await loadVocab(modelDir);
-  const config = JSON.parse(await Deno.readTextFile(`${modelDir}/config.json`));
-
-  const eosTokenId = vocab.tokenToId.get("<|endoftext|>")!;
-  const numDecoderLayers: number = config.decoder_layers;
-  const numHeads: number = config.decoder_attention_heads;
-  const headDim: number = config.d_model / numHeads;
-
-  // Load ONNX sessions
-  console.log(`Loading ONNX models from ${modelDir} ...`);
-  const encoderSession = await ort.InferenceSession.create(
-    `${modelDir}/encoder_model.onnx`,
-    { executionProviders: ["cpu"] },
-  );
-  const decoderSession = await ort.InferenceSession.create(
-    `${modelDir}/decoder_model_merged.onnx`,
-    { executionProviders: ["cpu"], graphOptimizationLevel: "disabled" },
-  );
-
-  // Load and preprocess audio
-  console.log(`Loading audio from ${args.audio} ...`);
-  const audio = await loadAudio(args.audio!);
-  console.log("Computing mel spectrogram ...");
-  const melFeatures = logMelSpectrogram(audio);
-
-  // Encoder: input_features [1, N_MELS, N_FRAMES] → last_hidden_state
-  const inputFeatures = new ort.Tensor("float32", melFeatures, [1, N_MELS, N_FRAMES]);
-  console.log("Running encoder ...");
-  const encoderOut = await encoderSession.run({ input_features: inputFeatures });
-  const encoderHidden = encoderOut["last_hidden_state"];
-
-  // ─── Greedy autoregressive decoding ──────────────────────────────────────────
-  console.log("Decoding ...");
-  const t0 = performance.now();
-
-  const initialTokens = buildInitialTokens(vocab, args.language, args.task);
-  const generatedIds: number[] = [...initialTokens];
-  const maxTargetPositions: number = config.max_target_positions ?? 448;
-  const maxSteps = Math.min(args.maxNewTokens, maxTargetPositions - initialTokens.length);
-
-  // Step 0: use_cache_branch=false — computes encoder cross-attention KV from hidden states
+/** Decode a single 30s chunk given its encoder hidden states. Streams text via callback. */
+async function decodeChunk(
+  encoderHidden: ort.Tensor,
+  decoderSession: ort.InferenceSession,
+  initialTokens: number[],
+  eosTokenId: number,
+  vocabSize: number,
+  maxSteps: number,
+  numDecoderLayers: number,
+  numHeads: number,
+  headDim: number,
+  onToken?: (tokenId: number) => void,
+): Promise<number[]> {
+  // Step 0: use_cache_branch=false — computes encoder cross-attention KV
   const feeds0: Record<string, ort.Tensor> = {
     input_ids: new ort.Tensor("int64", BigInt64Array.from(initialTokens.map(BigInt)), [1, initialTokens.length]),
     encoder_hidden_states: encoderHidden,
@@ -443,9 +404,8 @@ async function run() {
   }
   const out0 = await decoderSession.run(feeds0);
 
-  // Extract first generated token from step 0 logits
+  const generatedIds: number[] = [];
   const logits0 = out0["logits"].data as Float32Array;
-  const vocabSize = out0["logits"].dims[2];
   {
     const offset = (initialTokens.length - 1) * vocabSize;
     let best = 0, bestV = -Infinity;
@@ -453,10 +413,10 @@ async function run() {
       if (logits0[offset + v] > bestV) { bestV = logits0[offset + v]; best = v; }
     }
     generatedIds.push(best);
+    if (onToken) onToken(best);
   }
 
-  // Store encoder KV from step 0 — these are constant throughout decoding.
-  // Subsequent decoder steps output dummy encoder KV tensors with batch=0.
+  // Store encoder KV from step 0 — constant throughout decoding
   const encoderKVCache: Record<string, ort.Tensor> = {};
   let decoderKVCache: Record<string, ort.Tensor> = {};
   for (let i = 0; i < numDecoderLayers; i++) {
@@ -466,7 +426,6 @@ async function run() {
     encoderKVCache[`past_key_values.${i}.encoder.value`] = out0[`present.${i}.encoder.value`];
   }
 
-  // Steps 1+: use_cache_branch=true — reuse cached encoder KV
   for (let step = 1; step < maxSteps; step++) {
     const lastToken = generatedIds[generatedIds.length - 1];
     if (lastToken === eosTokenId) break;
@@ -491,8 +450,8 @@ async function run() {
       if (logitsData[v] > nextVal) { nextVal = logitsData[v]; nextId = v; }
     }
     generatedIds.push(nextId);
+    if (onToken) onToken(nextId);
 
-    // Only update decoder self-attention KV cache; encoder KV stays constant
     decoderKVCache = {};
     for (let i = 0; i < numDecoderLayers; i++) {
       decoderKVCache[`past_key_values.${i}.decoder.key`] = decoderOut[`present.${i}.decoder.key`];
@@ -500,12 +459,118 @@ async function run() {
     }
   }
 
-  const elapsed = (performance.now() - t0) / 1000;
+  // Strip trailing EOS if present
+  if (generatedIds.length > 0 && generatedIds[generatedIds.length - 1] === eosTokenId) {
+    generatedIds.pop();
+  }
+  return generatedIds;
+}
 
-  const outputIds = generatedIds.slice(initialTokens.length);
-  const text = decodeTokens(outputIds, vocab).replace(/\s+/g, " ").trim();
-  console.log(`\n${text}`);
-  console.log(`\n[${elapsed.toFixed(2)}s on Deno + ONNX Runtime]`);
+/** Detect language from the first chunk's encoder output. */
+async function detectLanguage(
+  encoderHidden: ort.Tensor,
+  decoderSession: ort.InferenceSession,
+  vocab: TokenizerVocab,
+  numDecoderLayers: number,
+  numHeads: number,
+  headDim: number,
+): Promise<string> {
+  const sotId = vocab.tokenToId.get("<|startoftranscript|>")!;
+  const feeds: Record<string, ort.Tensor> = {
+    input_ids: new ort.Tensor("int64", BigInt64Array.from([BigInt(sotId)]), [1, 1]),
+    encoder_hidden_states: encoderHidden,
+    use_cache_branch: new ort.Tensor("bool", [false], [1]),
+  };
+  for (let i = 0; i < numDecoderLayers; i++) {
+    feeds[`past_key_values.${i}.decoder.key`] = new ort.Tensor("float32", new Float32Array(0), [1, numHeads, 0, headDim]);
+    feeds[`past_key_values.${i}.decoder.value`] = new ort.Tensor("float32", new Float32Array(0), [1, numHeads, 0, headDim]);
+    feeds[`past_key_values.${i}.encoder.key`] = new ort.Tensor("float32", new Float32Array(0), [1, numHeads, 0, headDim]);
+    feeds[`past_key_values.${i}.encoder.value`] = new ort.Tensor("float32", new Float32Array(0), [1, numHeads, 0, headDim]);
+  }
+  const out = await decoderSession.run(feeds);
+  const logits = out["logits"].data as Float32Array;
+  const langs = getLanguageTokenIds(vocab);
+  let bestLang = langs[0], bestVal = -Infinity;
+  for (const lang of langs) {
+    if (logits[lang.id] > bestVal) { bestVal = logits[lang.id]; bestLang = lang; }
+  }
+  return bestLang.code;
+}
+
+async function run() {
+  const vocab = await loadVocab(modelDir);
+  const config = JSON.parse(await Deno.readTextFile(`${modelDir}/config.json`));
+
+  const eosTokenId = vocab.tokenToId.get("<|endoftext|>")!;
+  const numDecoderLayers: number = config.decoder_layers;
+  const numHeads: number = config.decoder_attention_heads;
+  const headDim: number = config.d_model / numHeads;
+  const maxTargetPositions: number = config.max_target_positions ?? 448;
+  const vocabSize: number = config.vocab_size;
+
+  const enc = new TextEncoder();
+
+  // Load ONNX sessions
+  console.log(`Loading ONNX models from ${modelDir} ...`);
+  const encoderSession = await ort.InferenceSession.create(
+    `${modelDir}/encoder_model.onnx`,
+    { executionProviders: ["cpu"] },
+  );
+  const decoderSession = await ort.InferenceSession.create(
+    `${modelDir}/decoder_model_merged.onnx`,
+    { executionProviders: ["cpu"], graphOptimizationLevel: "disabled" },
+  );
+
+  // Load audio
+  console.log(`Loading audio from ${audioPath} ...`);
+  const audio = await loadAudio(audioPath);
+  const totalSamples = audio.length;
+
+  // Sliding window parameters
+  const stepSamples = Math.round((CHUNK_LENGTH_S - strideS) * SAMPLE_RATE);
+  const numChunks = totalSamples <= N_SAMPLES ? 1 : Math.ceil((totalSamples - N_SAMPLES) / stepSamples) + 1;
+
+  const t0 = performance.now();
+  let detectedLang = language;
+  let totalChars = 0;
+
+  for (let c = 0; c < numChunks; c++) {
+    const offset = c * stepSamples;
+    const chunkAudio = audio.subarray(offset, Math.min(offset + N_SAMPLES, totalSamples));
+
+    // Mel spectrogram → encoder
+    const melFeatures = logMelSpectrogram(chunkAudio);
+    const inputFeatures = new ort.Tensor("float32", melFeatures, [1, N_MELS, N_FRAMES]);
+    const encoderOut = await encoderSession.run({ input_features: inputFeatures });
+    const encoderHidden = encoderOut["last_hidden_state"];
+
+    // Language detection on first chunk
+    if (!detectedLang) {
+      detectedLang = await detectLanguage(encoderHidden, decoderSession, vocab, numDecoderLayers, numHeads, headDim);
+    }
+
+    const langTokenId = vocab.tokenToId.get(`<|${detectedLang}|>`)!;
+    const initialTokens = buildInitialTokens(vocab, langTokenId, task);
+    const maxSteps = maxTargetPositions - initialTokens.length;
+
+    // Stream tokens to stdout as they are decoded
+    const onToken = (tokenId: number) => {
+      if (tokenId === eosTokenId) return;
+      const text = decodeTokens([tokenId], vocab);
+      totalChars += text.length;
+      Deno.stdout.writeSync(enc.encode(text));
+    };
+
+    await decodeChunk(
+      encoderHidden, decoderSession, initialTokens,
+      eosTokenId, vocabSize, maxSteps,
+      numDecoderLayers, numHeads, headDim,
+      onToken,
+    );
+  }
+
+  const elapsed = (performance.now() - t0) / 1000;
+  console.log(`\n[${totalChars} chars, ${elapsed.toFixed(2)}s on Deno + ONNX Runtime]`);
 }
 
 await run();
