@@ -1,5 +1,6 @@
 {
   "tasks": {
-    "whisper-transcribe-deno": "deno run --allow-all deno/whisper_transcribe_onnx.ts"
+    "whisper-transcribe-deno": "deno run --allow-all deno/whisper_transcribe_onnx.ts",
+    "whisper-transcribe-ort": "deno run --allow-all deno/whisper_transcribe_ort.ts"
   }
 }
