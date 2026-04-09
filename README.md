@@ -36,6 +36,18 @@ whisper-transcribe-ort samples/transcribing_1.mp3 --model-dir ./whisper-small-on
 whisper-transcribe-ort samples/transcribing_1.mp3 --language en --task transcribe
 ```
 
+### 4. Transcribe with Deno + TypeScript (direct ONNX runtime)
+
+```bash
+deno task whisper-transcribe-deno -- samples/transcribing_1.mp3
+deno task whisper-transcribe-deno -- samples/transcribing_1.mp3 --model-dir ./whisper-small-onnx
+deno task whisper-transcribe-deno -- samples/transcribing_1.mp3 --language en --task transcribe
+deno task whisper-transcribe-deno -- samples/transcribing_1.mp3 --chunk-length-s 20 --stride-length-s 3 --max-new-tokens 768
+```
+
+Note: this command expects ONNX files exported by the current `whisper-export-onnx` command (which generates `decoder_model_merged.onnx`).
+For long audio files, tune `--chunk-length-s`, `--stride-length-s`, and `--max-new-tokens` if the transcript seems cut.
+
 ## CLI Reference
 
 | Command | Description |
@@ -43,6 +55,7 @@ whisper-transcribe-ort samples/transcribing_1.mp3 --language en --task transcrib
 | `whisper-transcribe` | Run Whisper inference with PyTorch |
 | `whisper-export-onnx` | Export Whisper to ONNX format |
 | `whisper-transcribe-ort` | Run Whisper inference with ONNX Runtime |
+| `deno task whisper-transcribe-deno -- ...` | Run Whisper inference in Deno (TypeScript + ONNX) |
 
 Use `--help` on any command for full argument details.
 

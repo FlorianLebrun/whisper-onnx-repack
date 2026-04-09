@@ -1,6 +1,7 @@
 """Transcribe audio using a Whisper ONNX model via ONNX Runtime."""
 
 import argparse
+from pathlib import Path
 import time
 
 from optimum.onnxruntime import ORTModelForSpeechSeq2Seq
@@ -21,7 +22,9 @@ def main() -> None:
 
     print(f"Loading ONNX model from {args.model_dir} …")
     processor = WhisperProcessor.from_pretrained(args.model_dir)
-    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model_dir, use_merged=False)
+    merged_model_path = Path(args.model_dir) / "decoder_model_merged.onnx"
+    use_merged = merged_model_path.exists()
+    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model_dir, use_merged=use_merged)
 
     forced_decoder_ids = processor.get_decoder_prompt_ids(
         language=args.language,

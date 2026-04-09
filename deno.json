@@ -1,0 +1,5 @@
+{
+  "tasks": {
+    "whisper-transcribe-deno": "deno run --allow-all deno/whisper_transcribe_onnx.ts"
+  }
+}

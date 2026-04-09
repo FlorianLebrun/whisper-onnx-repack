@@ -16,7 +16,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print(f"Exporting {args.model} → {args.output} …")
-    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model, export=True)
+    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model, export=True, use_merged=True)
     processor = WhisperProcessor.from_pretrained(args.model)
 
     model.save_pretrained(args.output)
