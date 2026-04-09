@@ -21,7 +21,7 @@ def main() -> None:
 
     print(f"Loading ONNX model from {args.model_dir} …")
     processor = WhisperProcessor.from_pretrained(args.model_dir)
-    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model_dir)
+    model = ORTModelForSpeechSeq2Seq.from_pretrained(args.model_dir, use_merged=False)
 
     forced_decoder_ids = processor.get_decoder_prompt_ids(
         language=args.language,
